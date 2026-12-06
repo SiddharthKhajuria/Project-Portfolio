@@ -1,0 +1,108 @@
+name: Build, scan, and publish portfolio image
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_REPO: docker.io/siddharth10031997/project-portfolio
+      IMAGE_TAG: sha-${{ github.sha }}
+
+    steps:
+      - name: Check out portfolio
+        uses: actions/checkout@v4
+
+      - name: Check required secrets
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TARGET_REPO_TOKEN: ${{ secrets.KUBERNETES_CKA_TOKEN }}
+        run: |
+          test -n "$DOCKERHUB_TOKEN" || { echo "Missing DOCKERHUB_TOKEN secret"; exit 1; }
+          test -n "$TARGET_REPO_TOKEN" || { echo "Missing KUBERNETES_CKA_TOKEN secret"; exit 1; }
+
+      - name: Build image
+        run: docker build --pull --tag "$IMAGE_REPO:$IMAGE_TAG" .
+
+      - name: Generate image SBOM
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REPO }}:${{ env.IMAGE_TAG }}
+          format: spdx-json
+          output: sbom.spdx.json
+          exit-code: '0'
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: portfolio-image-sbom
+          path: sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REPO }}:${{ env.IMAGE_TAG }}
+          format: table
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: siddharth10031997
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push image and capture digest
+        id: published
+        run: |
+          docker push "$IMAGE_REPO:$IMAGE_TAG"
+          digest="$(docker image inspect "$IMAGE_REPO:$IMAGE_TAG" --format '{{index .RepoDigests 0}}' | awk -F@ '{print $2}')"
+          test -n "$digest" || { echo "Could not determine pushed image digest"; exit 1; }
+          echo "image=$IMAGE_REPO@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Check out kubernetes-CKA
+        uses: actions/checkout@v4
+        with:
+          repository: SiddharthKhajuria/kubernetes-CKA
+          ref: main
+          token: ${{ secrets.KUBERNETES_CKA_TOKEN }}
+          path: kubernetes-CKA
+
+      - name: Update manifest to immutable image digest
+        working-directory: kubernetes-CKA
+        env:
+          IMAGE: ${{ steps.published.outputs.image }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const manifest = 'nginx.yaml';
+          const source = fs.readFileSync(manifest, 'utf8');
+          let replacements = 0;
+          const updated = source.replace(/^([\t ]*image:[\t ]*).*$/gm, (_, prefix) => {
+            replacements += 1;
+            return `${prefix}${process.env.IMAGE}`;
+          });
+          if (replacements === 0) {
+            throw new Error(`No image field found in ${manifest}`);
+          }
+          fs.writeFileSync(manifest, updated);
+          NODE
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add nginx.yaml
+          if git diff --cached --quiet; then
+            echo "Manifest already references this image digest"
+          else
+            git commit -m "Update portfolio image digest"
+            git push origin main
+          fi
